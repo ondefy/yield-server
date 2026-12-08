@@ -4,15 +4,26 @@ on:
     workflows: ["Test_Change"]
     types: [completed]
 
-permissions:
-  pull-requests: write
-  actions: read
+# SECURITY (SEC-1208-09): this workflow runs with a write token in the context
+# of the default branch, but the artifact it consumes is produced by a
+# pull_request run that executes PR (possibly fork) code. Treat the artifact as
+# untrusted data: never execute it, never trust the PR number in it, never
+# render its content as live markdown.
+permissions: {}
 
 jobs:
   comment:
+    # Only handle runs of the test workflow that were triggered by a pull request.
+    # We don't gate on conclusion because the test workflow intentionally exits
+    # non-zero when an adapter errors, and we still want to post the error comment.
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      pull-requests: write
     steps:
-      - name: Download PR comments artifact
+      - name: Download PR comments artifact (untrusted)
         id: download
         uses: actions/download-artifact@v4
         with:
@@ -30,32 +41,80 @@ jobs:
             const fs = require('fs');
             const path = require('path');
 
+            const MAX_FILES = 20;
+            const MAX_BODY = 20000;
+
+            const run = context.payload.workflow_run;
             const dir = 'pr-comments';
             if (!fs.existsSync(dir)) {
               core.info('No pr-comments directory, nothing to post.');
               return;
             }
 
-            const prNumberPath = path.join(dir, 'pr-number.txt');
-            if (!fs.existsSync(prNumberPath)) {
-              core.info('No pr-number.txt, nothing to post.');
+            // Resolve the PR from GitHub's own data, never from the artifact.
+            // (workflow_run.pull_requests is empty for fork PRs.)
+            let pr;
+            const open = await github.paginate(github.rest.pulls.list, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`,
+              per_page: 100,
+            });
+            pr = open.find(p => p.head.sha === run.head_sha);
+            if (!pr) {
+              const assoc = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                commit_sha: run.head_sha,
+              });
+              pr = assoc.data.find(
+                p => p.state === 'open' && p.head.sha === run.head_sha &&
+                  p.head.repo && p.head.repo.full_name === run.head_repository.full_name
+              );
+            }
+            if (!pr) {
+              core.info('No open pull request matches this workflow run, nothing to post.');
               return;
             }
-            const prNumber = Number(fs.readFileSync(prNumberPath, 'utf8').trim());
-            if (!Number.isInteger(prNumber) || prNumber <= 0) {
-              core.setFailed(`Invalid PR number in artifact: ${prNumber}`);
-              return;
+
+            // The artifact's PR number is only informational; warn on mismatch.
+            const prNumberPath = path.join(dir, 'pr-number.txt');
+            if (fs.existsSync(prNumberPath)) {
+              const claimed = Number(fs.readFileSync(prNumberPath, 'utf8').trim());
+              if (claimed !== pr.number) {
+                core.warning(`Artifact claims PR ${claimed} but the run belongs to PR ${pr.number}; using ${pr.number}.`);
+              }
             }
 
             const files = fs.readdirSync(dir)
               .filter(f => f.endsWith('.md'))
-              .sort();
+              .filter(f => {
+                const st = fs.lstatSync(path.join(dir, f));
+                return st.isFile() && !st.isSymbolicLink();
+              })
+              .sort()
+              .slice(0, MAX_FILES);
 
             for (const f of files) {
-              const body = fs.readFileSync(path.join(dir, f), 'utf8');
-              if (!body.trim()) continue;
+              let text = fs.readFileSync(path.join(dir, f), 'utf8').replace(/\0/g, '');
+              if (!text.trim()) continue;
+              if (text.length > MAX_BODY) {
+                text = text.slice(0, MAX_BODY) + '\n... [truncated]';
+              }
+              // Render as inert text: a fence longer than any backtick run in the
+              // content, so no links, mentions, images or HTML are interpreted.
+              const longest = Math.max(0, ...(text.match(/`+/g) || []).map(m => m.length));
+              const fence = '`'.repeat(Math.max(3, longest + 1));
+              const body = [
+                'Automated adapter test output (generated from the PR code, shown as plain text):',
+                '',
+                fence + 'text',
+                text,
+                fence,
+              ].join('\n');
               await github.rest.issues.createComment({
-                issue_number: prNumber,
+                issue_number: pr.number,
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 body,
